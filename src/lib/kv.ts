@@ -49,7 +49,10 @@ export const kv = {
           signal: AbortSignal.timeout(3000),
         });
 
-        if (!res.ok) return null;
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          return null;
+        }
 
         const data = await res.json();
         if (!data || data.result === null || data.result === undefined) {
@@ -139,7 +142,7 @@ export const kv = {
             ? ["SET", key, serialized, "EX", ttlSeconds]
             : ["SET", key, serialized];
 
-        await fetch(url, {
+        const res = await fetch(url, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${token}`,
@@ -149,6 +152,7 @@ export const kv = {
           cache: "no-store",
           signal: AbortSignal.timeout(3000),
         });
+        await res.body?.cancel().catch(() => {});
       } catch (err) {
         console.warn(`L2 Redis SET error for key ${key}:`, err);
       }
@@ -169,13 +173,14 @@ export const kv = {
     if (!isConfigured) return;
 
     try {
-      await fetch(`${url}/del/${encodeURIComponent(key)}`, {
+      const res = await fetch(`${url}/del/${encodeURIComponent(key)}`, {
         headers: {
           Authorization: `Bearer ${token}`,
         },
         cache: "no-store",
         signal: AbortSignal.timeout(3000),
       });
+      await res.body?.cancel().catch(() => {});
     } catch (err) {
       console.warn(`L2 Redis DEL error for key ${key}:`, err);
     }

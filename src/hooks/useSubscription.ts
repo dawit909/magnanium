@@ -19,9 +19,54 @@ let cachedState: SubscriptionState = {
 };
 
 const listeners = new Set<(state: SubscriptionState) => void>();
+let inFlightRefresh: Promise<void> | null = null;
+let lastRefreshAt = 0;
+const MOUNT_DEDUP_MS = 2000;
 
-function notifyListeners() {
+const UNAUTHENTICATED_STATE: SubscriptionState = {
+  isAuthenticated: false,
+  userEmail: null,
+  artists: {},
+  isLoading: false,
+};
+
+function updateCachedState(next: SubscriptionState) {
+  cachedState = next;
+  lastRefreshAt = Date.now();
   listeners.forEach((listener) => listener(cachedState));
+}
+
+async function fetchSessionShared(force: boolean = false): Promise<void> {
+  if (inFlightRefresh) {
+    return inFlightRefresh;
+  }
+  if (!force && lastRefreshAt > 0 && Date.now() - lastRefreshAt < MOUNT_DEDUP_MS) {
+    return;
+  }
+
+  inFlightRefresh = (async () => {
+    try {
+      const res = await fetch(`/api/auth/session?_t=${Date.now()}`, { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.authenticated && data.user) {
+          updateCachedState({
+            isAuthenticated: true,
+            userEmail: data.user.email,
+            artists: data.user.artists || {},
+            isLoading: false,
+          });
+          return;
+        }
+      }
+    } catch {}
+
+    updateCachedState(UNAUTHENTICATED_STATE);
+  })().finally(() => {
+    inFlightRefresh = null;
+  });
+
+  return inFlightRefresh;
 }
 
 export function useSubscription() {
@@ -29,42 +74,20 @@ export function useSubscription() {
 
   useEffect(() => {
     listeners.add(setState);
+    setState(cachedState);
     return () => {
       listeners.delete(setState);
     };
   }, []);
 
   const refreshSession = useCallback(async () => {
-    try {
-      const res = await fetch(`/api/auth/session?_t=${Date.now()}`, { cache: "no-store" });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.authenticated && data.user) {
-          cachedState = {
-            isAuthenticated: true,
-            userEmail: data.user.email,
-            artists: data.user.artists || {},
-            isLoading: false,
-          };
-          notifyListeners();
-          return;
-        }
-      }
-    } catch {}
-
-    cachedState = {
-      isAuthenticated: false,
-      userEmail: null,
-      artists: {},
-      isLoading: false,
-    };
-    notifyListeners();
+    return fetchSessionShared(true);
   }, []);
 
   useEffect(() => {
-    // Initial fetch on mount
-    refreshSession();
-  }, [refreshSession]);
+    // Initial fetch on mount (deduplicated across simultaneously mounted hook consumers)
+    fetchSessionShared(false);
+  }, []);
 
   const isFollowing = useCallback(
     (personId: number) => {
@@ -124,24 +147,17 @@ export function useSubscription() {
 
         if (res.status === 401) {
           // Session expired on server -> reset local auth state
-          cachedState = {
-            isAuthenticated: false,
-            userEmail: null,
-            artists: {},
-            isLoading: false,
-          };
-          notifyListeners();
+          updateCachedState(UNAUTHENTICATED_STATE);
           return false;
         }
 
         if (res.ok) {
           const data = await res.json();
           if (data.user) {
-            cachedState = {
+            updateCachedState({
               ...cachedState,
               artists: data.user.artists || {},
-            };
-            notifyListeners();
+            });
             return true;
           }
         }
@@ -222,7 +238,7 @@ export function useSubscription() {
     ) => {
       // Optimistically update cachedState so the UI responds with zero delay
       if (cachedState.artists[String(personId)]) {
-        cachedState = {
+        updateCachedState({
           ...cachedState,
           artists: {
             ...cachedState.artists,
@@ -231,8 +247,7 @@ export function useSubscription() {
               ...options,
             },
           },
-        };
-        notifyListeners();
+        });
       }
 
       return sendSubscriptionUpdate({
@@ -248,13 +263,7 @@ export function useSubscription() {
     try {
       const res = await fetch("/api/auth/delete-account", { method: "POST" });
       if (res.ok) {
-        cachedState = {
-          isAuthenticated: false,
-          userEmail: null,
-          artists: {},
-          isLoading: false,
-        };
-        notifyListeners();
+        updateCachedState(UNAUTHENTICATED_STATE);
         return true;
       }
     } catch (err) {
@@ -268,13 +277,7 @@ export function useSubscription() {
       await fetch("/api/auth/session", { method: "POST" });
     } catch {}
 
-    cachedState = {
-      isAuthenticated: false,
-      userEmail: null,
-      artists: {},
-      isLoading: false,
-    };
-    notifyListeners();
+    updateCachedState(UNAUTHENTICATED_STATE);
   }, []);
 
   return {

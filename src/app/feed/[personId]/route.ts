@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse, after } from "next/server";
 import { getPersonReleases } from "@/lib/tmdb";
 import { generateRssFeed } from "@/lib/rss";
 import {
@@ -102,9 +102,15 @@ export async function GET(
       contentType = "application/rss+xml; charset=utf-8";
     }
 
-    // 4. Generate ETag, update KV cache with 24h TTL, and negotiate cached response
+    // 4. Generate ETag, update KV cache with 24h TTL cleanly via Next.js after() so serverless
+    // functions do not freeze mid-flight and leak timed-out Redis writes into subsequent requests.
     const etag = generateEtag(payload);
-    kv.set(etagKey, etag, CACHE_TTL.FEED_ETAG).catch(() => {});
+    const persistEtag = () => kv.set(etagKey, etag, CACHE_TTL.FEED_ETAG).catch(() => {});
+    try {
+      after(persistEtag);
+    } catch {
+      await persistEtag();
+    }
 
     const cacheConfig = isJson ? HTTP_CACHE.FEED_JSON : HTTP_CACHE.FEED_RSS;
 
