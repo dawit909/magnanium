@@ -5,26 +5,146 @@ import { generateEtag, isEtagMatch } from "./etag";
 import { HTTP_CACHE, TIME_MS, APP_CONFIG, AUTH_CONFIG } from "./constants";
 import { getSession, SessionPayload } from "./subscriptions";
 
+export interface RequestSiteUrlOptions {
+  /**
+   * When true (e.g. email alerts dispatched by cron), prefer the canonical production
+   * site URL over transient Vercel deployment or `.vercel.app` preview URLs.
+   */
+  preferCanonical?: boolean;
+}
+
+function normalizeOrigin(rawUrl: string): string {
+  const trimmed = rawUrl.trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  const cleanHost = trimmed.split("/")[0].toLowerCase();
+  const isLocal =
+    cleanHost.startsWith("localhost") ||
+    cleanHost.startsWith("127.0.0.1") ||
+    cleanHost.startsWith("[::1]") ||
+    cleanHost.startsWith("::1");
+  return `${isLocal ? "http" : "https"}://${trimmed}`;
+}
+
+function extractCleanHostname(hostOrUrl: string): string {
+  const withoutProto = hostOrUrl.replace(/^https?:\/\//i, "").split("/")[0].trim();
+  if (withoutProto.startsWith("[")) {
+    const endBracket = withoutProto.indexOf("]");
+    return (endBracket >= 0 ? withoutProto.slice(0, endBracket + 1) : withoutProto).toLowerCase();
+  }
+  return withoutProto.split(":")[0].toLowerCase();
+}
+
+function isLocalHost(host: string): boolean {
+  const clean = extractCleanHostname(host);
+  return clean === "localhost" || clean === "127.0.0.1" || clean === "::1" || clean === "[::1]";
+}
+
+/**
+ * Resolve the canonical production site URL from environment variables or APP_CONFIG default.
+ */
+export function getCanonicalProductionSiteUrl(): string {
+  const explicit = process.env.NEXT_PUBLIC_SITE_URL || process.env.SITE_URL;
+  if (explicit && explicit.trim()) {
+    return normalizeOrigin(explicit);
+  }
+
+  const vercelProdUrl = process.env.VERCEL_PROJECT_PRODUCTION_URL;
+  if (vercelProdUrl && vercelProdUrl.trim()) {
+    return normalizeOrigin(vercelProdUrl);
+  }
+
+  return APP_CONFIG.DEFAULT_SITE_URL;
+}
+
+/**
+ * Detect whether a hostname is a Vercel per-deployment URL (e.g. `project-abc123-team.vercel.app`)
+ * rather than the canonical production alias (`magnanium.vercel.app`) or a custom domain.
+ */
+function isVercelDeploymentHost(host: string): boolean {
+  const cleanHost = extractCleanHostname(host);
+  if (!cleanHost || !cleanHost.endsWith(".vercel.app")) {
+    return false;
+  }
+
+  const prodHost = extractCleanHostname(getCanonicalProductionSiteUrl());
+  if (prodHost && cleanHost === prodHost) {
+    return false;
+  }
+
+  const vercelUrlHost = process.env.VERCEL_URL ? extractCleanHostname(process.env.VERCEL_URL) : "";
+  if (vercelUrlHost && cleanHost === vercelUrlHost) {
+    return true;
+  }
+
+  // Fallback pattern when Vercel system environment variables are not exposed:
+  // Matches `<project>-<alnum hash w/ digit>-<scope>.vercel.app` or `<project>-<hash>-<team>-projects.vercel.app`.
+  return (
+    /^.+-(?=[a-z0-9]*\d)[a-z0-9]{8,10}-[a-z0-9-]+\.vercel\.app$/i.test(cleanHost) ||
+    /^.+-[a-z0-9]+-[a-z0-9-]+-projects\.vercel\.app$/i.test(cleanHost)
+  );
+}
+
 /**
  * Resolve canonical site URL from request headers or environment.
+ * Avoids leaking Vercel's internal per-deployment cron hostname (`VERCEL_URL`, e.g.
+ * `magnanium-efqbfs6jm-zibabs-projects.vercel.app`) when a canonical production URL applies.
  */
 export function getRequestSiteUrl(
   request: Request | NextRequest,
-  fallback: string = APP_CONFIG.DEFAULT_SITE_URL
+  fallback: string = APP_CONFIG.DEFAULT_SITE_URL,
+  options?: RequestSiteUrlOptions
 ): string {
-  if (process.env.NEXT_PUBLIC_SITE_URL) {
-    return process.env.NEXT_PUBLIC_SITE_URL;
-  }
-  const headers = request.headers;
-  const host = headers.get("x-forwarded-host") || headers.get("host") || "";
-  if (!host) {
-    return fallback;
+  const explicit = process.env.NEXT_PUBLIC_SITE_URL || process.env.SITE_URL;
+  if (explicit && explicit.trim()) {
+    return normalizeOrigin(explicit);
   }
 
-  const forwardedProto = headers.get("x-forwarded-proto");
-  const protocol =
-    forwardedProto ||
-    (host.startsWith("localhost") || host.startsWith("127.0.0.1") ? "http" : "https");
+  const headers = request.headers;
+  const rawHost = headers.get("x-forwarded-host") || headers.get("host") || "";
+  const host = rawHost.split(",")[0].trim();
+
+  if (!host) {
+    const vercelProdUrl = process.env.VERCEL_PROJECT_PRODUCTION_URL;
+    if (vercelProdUrl && vercelProdUrl.trim()) {
+      return normalizeOrigin(vercelProdUrl);
+    }
+    return normalizeOrigin(fallback) || APP_CONFIG.DEFAULT_SITE_URL;
+  }
+
+  if (isLocalHost(host)) {
+    const rawProto = headers.get("x-forwarded-proto") || "";
+    const protocol = rawProto.split(",")[0].trim() || "http";
+    return `${protocol}://${host}`;
+  }
+
+  const userAgent = (headers.get("user-agent") || "").toLowerCase();
+  const isCronInvocation = userAgent.startsWith("vercel-cron/");
+  const isVercelProd = process.env.VERCEL_ENV === "production";
+  const isVercelPreview = process.env.VERCEL_ENV === "preview";
+  const cleanHost = extractCleanHostname(host);
+
+  // Vercel Cron invokes `/api/cron/*` using the per-deployment hostname (`*.vercel.app`)
+  // instead of the production alias. Always rewrite cron / email alert links to canonical prod.
+  if (isCronInvocation) {
+    return getCanonicalProductionSiteUrl();
+  }
+
+  if (
+    options?.preferCanonical &&
+    (isVercelProd || isVercelDeploymentHost(host) || cleanHost.endsWith(".vercel.app"))
+  ) {
+    return getCanonicalProductionSiteUrl();
+  }
+
+  if (!isVercelPreview && isVercelDeploymentHost(host)) {
+    return getCanonicalProductionSiteUrl();
+  }
+
+  const rawProto = headers.get("x-forwarded-proto") || "";
+  const protocol = rawProto.split(",")[0].trim() || "https";
 
   return `${protocol}://${host}`;
 }

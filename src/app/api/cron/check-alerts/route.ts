@@ -11,7 +11,7 @@ import { sendReleaseAlertEmail } from "@/lib/email";
 import { getDateWindowBoundaries, filterReleases } from "@/lib/feed-filter";
 import { extractFeedOptions } from "@/lib/feed-options";
 import { getRequestSiteUrl } from "@/lib/api-response";
-import { AUTH_CONFIG } from "@/lib/constants";
+import { APP_CONFIG, AUTH_CONFIG } from "@/lib/constants";
 import { mapConcurrent } from "@/lib/async";
 import { kv } from "@/lib/kv";
 import { createPersonSlug } from "@/lib/slug";
@@ -23,6 +23,7 @@ import {
 import { FormattedRelease, AlertTimingWindow } from "@/types/tmdb";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 export const maxDuration = 60; // 60s timeout for cron on Vercel
 
 export async function GET(request: NextRequest) {
@@ -34,7 +35,9 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const siteUrl = getRequestSiteUrl(request);
+  const siteUrl = getRequestSiteUrl(request, APP_CONFIG.DEFAULT_SITE_URL, {
+    preferCanonical: true,
+  });
   const dryRun = request.nextUrl.searchParams.get("dryRun") === "true";
   const force = request.nextUrl.searchParams.get("force") === "true";
 
